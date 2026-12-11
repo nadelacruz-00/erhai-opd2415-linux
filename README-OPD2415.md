@@ -26,7 +26,7 @@ Each commit keeps its original author. They are applied in yzddmr6's order.
 | Suspend and wake | `e795ae8632` dwc3-qcom | No SoC reset when a USB cable is removed during s2idle. |
 | Suspend and wake | `2713a2eea5`, `3fbbe885f8`, `36bdafd4f7`, `020b2ebb54` qcom-pdc | Wake GPIOs get the correct trigger type in the PDC SPI registers. |
 | Suspend and wake | `79eb88c1d4` bq27xxx | Gauge access does not run into system sleep. Inert on this tablet: no device binds to `bq27xxx-battery` (the battery is `erhai-adsp-bat`). |
-| Display | `32bf5e5fd7` dpu | The core clock OPP vote is restored before the clocks start on resume. |
+| Display | `dfd7b23150`, `32bf5e5fd7` dpu | The core clock request is capped at the highest OPP, and the OPP vote is restored before the clocks start on resume. The second needs the first. |
 | Regulators | `4bad27179a`, `73f05c9877` qcom-rpmh | The boot readback does not change a rail's voltage or mode. |
 | Bluetooth | `2537f0506b` hci_qca | IBS state is reset on power off (WCN7880 fails after a quick off/on). |
 | Wi-Fi | `390334be50` ath12k | MHI is unprepared when power-up fails (memory leak). |
