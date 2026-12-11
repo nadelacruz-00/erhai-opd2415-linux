@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Post-boot tests for the erhai-opd2415-linux kernel (OnePlus Pad 3).
+
+Run on the tablet, as the desktop user, from a terminal in the GNOME session.
+Privileged reads use `sudo -n` per command. Each run writes
+~/erhai-ktest/<time>-<build-id>/results.json. Use `compare` to diff two runs.
+
+Commands (see README.md for the full workflow):
+  smoke                     safe checks, about 1 minute
+  video                     Iris decode/encode checks, about 1 minute
+  display  [--cycles N]     blank/unblank the panel (DPU resume vote)
+  suspend  [--mode M] [--cycles N] [--seconds S]
+                            RTC-timed suspend cycles through systemd
+  bt-cycle --yes [--cycles N]
+                            Bluetooth power off/on (disconnects pens, mice)
+  manual   lid|lid-entry|unplug|power-key
+                            guided tests that need your hands
+  compare  RUN_A RUN_B      fixed / regressed / same, per check
+  status                    show a reset left by an earlier run
+
+The suspend method and the wake attribution follow yzddmr6's
+docs/SUSPEND.en.md (onepluspad-2pro-mainline): wake IRQ, per-source
+wakeup_count, qcom_stats cxsd/ddr/aosd deltas.
+"""
+import argparse, ctypes, difflib, fcntl, glob, gzip, json, os, re, shlex
+import struct, subprocess, sys, tempfile, time
+from pathlib import Path
+
+ROOT = Path.home() / 'erhai-ktest'
+PENDING = ROOT / 'pending.json'
+PASS, FAIL, SKIP, INCON = 'PASS', 'FAIL', 'SKIP', 'INCONCLUSIVE'
+
+# dmesg patterns counted before and after each disruptive step
+PATTERNS = {
+    'oops': r'Internal error: Oops|BUG: |Kernel panic',
+    'warn': r'WARNING: CPU:|------------\[ cut here \]',
+    'dpu_vblank': r'vblank timeout|wait for commit done returned',
+    'dpu_err': r'\[dpu error\]',
+    'ath12k_err': r'ath12k.*(fail|error|timeout|crash)',
+    'bt_err': r'(Bluetooth: hci0|hci_qca).*(timeout|fail|error|Frame reassembly)',
+    'iris_err': r'(iris|qcom-iris).*(err|fail|timeout)',
+    'regulator_err': r'(regulator|rpmh).*(fail|error|unable)',
+    'pdc': r'qcom-pdc|pdc: ',
+    'adsp_timeout': r'(q6apm|qcom-prm|apr|gpr).*(timeout|timed out)',
+    'ufs_err': r'ufshcd.*(err|fail|abort)',
+}
+
+
+# ------------------------------------------------------------------ helpers
+def sh(cmd, timeout=30, sudo=False, check=False, env=None):
+    """Run a command. Returns (rc, stdout+stderr). A timeout gives rc 124."""
+    if isinstance(cmd, str):
+        cmd = shlex.split(cmd)
+    if sudo:
+        cmd = ['sudo', '-n'] + cmd
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout, env=env)
+        out = (p.stdout or '') + (p.stderr or '')
+        if check and p.returncode:
+            raise RuntimeError(f'{cmd}: rc={p.returncode}: {out[-400:]}')
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        return 124, f'timeout after {timeout}s: {" ".join(cmd)}'
+    except FileNotFoundError:
+        return 127, f'not found: {cmd[0]}'
+
+
+def rd(path, default=None):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def sudo_rd(path):
+    rc, out = sh(['cat', path], sudo=True, timeout=10)
+    return out.strip() if rc == 0 else None
+
+
+def boot_id():
+    return rd('/proc/sys/kernel/random/boot_id')
+
+
+def build_id():
+    data = Path('/sys/kernel/notes').read_bytes()
+    off = 0
+    while off + 12 <= len(data):
+        n, s, t = struct.unpack_from('<III', data, off)
+        name_end = off + 12 + ((n + 3) & ~3)
+        desc = data[name_end:name_end + s]
+        if t == 3:
+            return desc.hex()
+        off = name_end + ((s + 3) & ~3)
+    return 'unknown'
+
+
+def kconfig():
+    try:
+        text = gzip.open('/proc/config.gz', 'rt').read()
+    except OSError:
+        text = rd(f'/boot/config-{os.uname().release}', '')
+    cfg = {}
+    for line in text.splitlines():
+        if line.startswith('CONFIG_'):
+            k, _, v = line.partition('=')
+            cfg[k] = v
+    return cfg
+
+
+def dmesg():
+    rc, out = sh(['journalctl', '-k', '-b', '--no-pager', '-o', 'short-monotonic'],
+                 timeout=60)
+    return out if rc == 0 else ''
+
+
+def dmesg_counts(text=None):
+    text = dmesg() if text is None else text
+    return {k: len(re.findall(p, text)) for k, p in PATTERNS.items()}
+
+
+def delta(a, b):
+    return {k: b.get(k, 0) - a.get(k, 0) for k in b if b.get(k, 0) != a.get(k, 0)}
+
+
+def suspend_stats():
+    d = {}
+    for f in glob.glob('/sys/power/suspend_stats/*'):
+        d[os.path.basename(f)] = rd(f)
+    return d
+
+
+def wakeup_sources():
+    out = {}
+    for w in glob.glob('/sys/class/wakeup/wakeup*'):
+        name = rd(f'{w}/name', '?')
+        out[name] = {k: int(rd(f'{w}/{k}', '0') or 0)
+                     for k in ('wakeup_count', 'event_count', 'active_count')}
+    return out
+
+
+def qcom_stats():
+    res = {}
+    for sub in ('cxsd', 'ddr', 'aosd'):
+        txt = sudo_rd(f'/sys/kernel/debug/qcom_stats/{sub}')
+        if txt is None:
+            continue
+        m1 = re.search(r'Count:\s*(\d+)', txt)
+        m2 = re.search(r'Accumulated Duration:\s*(\d+)', txt)
+        res[sub] = {'count': int(m1.group(1)) if m1 else 0,
+                    'duration_s': round(int(m2.group(1)) / 19200000, 1) if m2 else 0}
+    return res
+
+
+def wake_irq():
+    n = rd('/sys/power/pm_wakeup_irq')
+    if not n:
+        return None, None
+    actions = rd(f'/sys/kernel/irq/{n}/actions', '')
+    chip = rd(f'/sys/kernel/irq/{n}/chip_name', '')
+    hw = rd(f'/sys/kernel/irq/{n}/hwirq', '')
+    return int(n), f'{actions} ({chip} {hw})'.strip()
+
+
+def suspended_seconds():
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def input_by_name(pattern):
+    for d in sorted(glob.glob('/sys/class/input/input*')):
+        if re.search(pattern, rd(f'{d}/name', '')):
+            return d
+    return None
+
+
+def bits(hexwords):
+    """Decode a sysfs capability bitmap (space-separated hex words, MSW first)."""
+    val = 0
+    for w in hexwords.split():
+        val = (val << 64) | int(w, 16)
+    return val
+
+
+def lid_closed():
+    """Read SW_LID (code 0) from gpio-keys with EVIOCGSW, through sudo."""
+    d = input_by_name(r'^gpio-keys$')
+    if not d:
+        return None
+    ev = glob.glob(f'{d}/event*')
+    if not ev:
+        return None
+    node = '/dev/input/' + os.path.basename(ev[0])
+    code = ('import fcntl,sys;f=open(sys.argv[1],"rb");b=bytearray(8);'
+            'fcntl.ioctl(f,0x80000000|(8<<16)|(0x45<<8)|0x1b,b);print(b[0]&1)')
+    rc, out = sh(['python3', '-I', '-c', code, node], sudo=True, timeout=10)
+    return out.strip() == '1' if rc == 0 else None
+
+
+def mem_sleep_get():
+    m = re.search(r'\[(\w+)\]', rd('/sys/power/mem_sleep', ''))
+    return m.group(1) if m else None
+
+
+def mem_sleep_set(mode):
+    rc, out = sh(['sh', '-c', f'echo {mode} > /sys/power/mem_sleep'], sudo=True)
+    return rc == 0
+
+
+def net_ok(timeout=60):
+    end = time.time() + timeout
+    while time.time() < end:
+        for n in glob.glob('/sys/class/net/*'):
+            drv = os.path.basename(os.path.realpath(f'{n}/device/driver')) \
+                if os.path.exists(f'{n}/device/driver') else ''
+            if drv.startswith('ath12k') and rd(f'{n}/operstate') == 'up':
+                return True, os.path.basename(n)
+        time.sleep(2)
+    return False, None
+
+
+def bt_powered(timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        rc, out = sh(['bluetoothctl', 'show'], timeout=10)
+        if rc == 0 and re.search(r'Powered:\s*yes', out):
+            return True
+        time.sleep(1)
+    return False
+
+
+# ------------------------------------------------------------------ run log
+class Run:
+    def __init__(self, command):
+        ROOT.mkdir(exist_ok=True)
+        self.bid = build_id()
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        self.dir = ROOT / f'{stamp}-{command}-{self.bid[:8]}'
+        self.dir.mkdir()
+        self.results = []
+        self.meta = {
+            'command': command, 'release': os.uname().release,
+            'version': os.uname().version, 'build_id': self.bid,
+            'boot_id': boot_id(), 'started': stamp,
+            'package': sh(['dpkg-query', '-W', '-f=${Version}',
+                           f'oneplus-erhai-linux-{".".join(os.uname().release.split(".")[:2])}'])[1].strip(),
+        }
+        print(f'run: {self.dir}\nkernel: {self.meta["release"]} '
+              f'({self.meta["package"]}) build-id {self.bid[:12]}')
+
+    def add(self, cid, status, detail='', **data):
+        self.results.append({'id': cid, 'status': status, 'detail': detail, 'data': data})
+        print(f'  {status:<13} {cid:<28} {detail}')
+        self.save()
+
+    def file(self, name, text):
+        (self.dir / name).write_text(text or '')
+
+    def save(self):
+        (self.dir / 'results.json').write_text(json.dumps(
+            {'meta': self.meta, 'results': self.results}, indent=1))
+
+    def pending(self, step, **extra):
+        rec = {'boot_id': boot_id(), 'run': str(self.dir), 'step': step,
+               'time': time.time(), **extra}
+        fd = os.open(PENDING, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.write(fd, json.dumps(rec).encode())
+        os.fsync(fd)
+        os.close(fd)
+        dfd = os.open(ROOT, os.O_RDONLY)
+        os.fsync(dfd)
+        os.close(dfd)
+
+    def done(self):
+        PENDING.unlink(missing_ok=True)
+
+    def summary(self):
+        counts = {}
+        for r in self.results:
+            counts[r['status']] = counts.get(r['status'], 0) + 1
+        print('summary: ' + ', '.join(f'{k} {v}' for k, v in sorted(counts.items())))
+        self.save()
+        return 1 if counts.get(FAIL) else 0
+
+
+def check_pending():
+    """Report a step that an earlier run did not finish."""
+    if not PENDING.exists():
+        return
+    rec = json.loads(PENDING.read_text())
+    rfile = Path(rec['run']) / 'results.json'
+    reset = rec['boot_id'] != boot_id()
+    status = FAIL if reset else INCON
+    detail = ('tablet reset during this step (new boot_id)' if reset
+              else 'step did not finish (same boot, script stopped)')
+    print(f'!! earlier run {rec["run"]}: step {rec["step"]}: {status}: {detail}')
+    if rfile.exists():
+        data = json.loads(rfile.read_text())
+        data['results'].append({'id': rec['step'], 'status': status,
+                                'detail': detail, 'data': rec})
+        rfile.write_text(json.dumps(data, indent=1))
+    PENDING.unlink()
+
+
+def need_sudo():
+    if sh(['true'], sudo=True)[0] != 0:
+        sys.exit('sudo -n does not work. Run `sudo -v` first, then run this again.')
+
+
+# ------------------------------------------------------------------ smoke
+def cmd_smoke(a):
+    need_sudo()
+    r = Run('smoke')
+    cfg = kconfig()
+    text = dmesg()
+    r.file('dmesg.txt', text)
+
+    # Adapted from yzddmr6 tests/test_physical_platform.py: right board, right DT.
+    model = rd('/proc/device-tree/model', '').rstrip('\0')
+    compat = (rd('/proc/device-tree/compatible', '') or '').replace('\0', ' ')
+    r.add('platform.dt-model', PASS if model == 'OnePlus Pad 3' and 'oneplus,erhai' in compat
+          else FAIL, f'{model!r} {compat.strip()!r}')
+
+    want = {'CONFIG_GUNYAH_WATCHDOG': 'y', 'CONFIG_HID_MAGICMOUSE': 'm',
+            'CONFIG_QCOM_PDC': 'y', 'CONFIG_BT_HCIUART_QCA': 'y',
+            'CONFIG_KEYBOARD_GPIO': 'y', 'CONFIG_VIDEO_QCOM_IRIS': 'm'}
+    bad = {k: cfg.get(k) for k, v in want.items() if cfg.get(k) != v}
+    r.add('kernel.config', FAIL if bad else PASS, f'mismatch {bad}' if bad else 'all expected options set')
+
+    c = dmesg_counts(text)
+    r.add('dmesg.health', FAIL if c['oops'] else PASS,
+          ' '.join(f'{k}={v}' for k, v in c.items() if v), **c)
+
+    # PDC series (2713a2eea5 ...): active only when the SPI config region is in the DT.
+    pdc = [p for p in glob.glob('/proc/device-tree/soc*/interrupt-controller@*/compatible')
+           if b'qcom,pdc' in Path(p).read_bytes()]
+    if pdc:
+        reg = Path(os.path.dirname(pdc[0]) + '/reg').read_bytes()
+        nreg = len(reg) // 16
+        lines = [l for l in text.splitlines() if re.search(PATTERNS['pdc'], l)]
+        r.add('dt.pdc-spi-region', PASS if nreg >= 2 else SKIP,
+              f'{nreg} reg ranges; the pdc picks {"can act" if nreg >= 2 else "are inert"}; '
+              f'{len(lines)} pdc log lines', log=lines[:20])
+    else:
+        r.add('dt.pdc-spi-region', INCON, 'pdc node not found in /proc/device-tree')
+
+    # bq27xxx pick (79eb88c1d4): inert unless a device binds to the driver.
+    bound = [p for p in glob.glob('/sys/bus/i2c/drivers/bq27xxx-battery/*-*')]
+    r.add('pick.bq27xxx-sleep', PASS if bound else SKIP,
+          f'bound: {bound}' if bound else 'no device bound (battery is erhai-adsp-bat); patch inert')
+
+    bat = '/sys/class/power_supply/erhai-adsp-bat'
+    cap, st = rd(f'{bat}/capacity'), rd(f'{bat}/status')
+    r.add('battery.read', PASS if cap and st else FAIL, f'capacity={cap} status={st}')
+
+    # Adapted from yzddmr6 pogo tests: Esc reaches userspace, touchpad is a clickpad.
+    cc = input_by_name(r'OnePlus Pad 3 Keyboard Consumer Control')
+    kb = input_by_name(r'^OnePlus Pad 3 Keyboard$')
+    if kb:
+        has_esc = any(bits(rd(f'{d}/capabilities/key', '0')) >> 1 & 1 for d in filter(None, [kb, cc]))
+        r.add('input.pogo-esc', PASS if has_esc else FAIL, 'KEY_ESC capability present' if has_esc else 'KEY_ESC missing')
+    else:
+        r.add('input.pogo-esc', SKIP, 'keyboard cover not attached')
+    tp = input_by_name(r'^OnePlus Pad 3 Touchpad$')
+    if tp:
+        props = bits(rd(f'{tp}/properties', '0'))
+        r.add('input.pogo-buttonpad', PASS if props & 4 else FAIL, f'properties=0x{props:x}')
+    else:
+        r.add('input.pogo-buttonpad', SKIP, 'touchpad not attached')
+
+    # gpio-keys lid switch: the target of f79ee4a21e and c7faa89465.
+    gk = input_by_name(r'^gpio-keys$')
+    if gk:
+        sw = bits(rd(f'{gk}/capabilities/sw', '0'))
+        wake = rd(f'{gk}/device/power/wakeup', '?')
+        r.add('input.lid-switch', PASS if sw & 1 else FAIL, f'SW_LID={"yes" if sw & 1 else "no"} wakeup={wake} closed={lid_closed()}')
+    else:
+        r.add('input.lid-switch', FAIL, 'gpio-keys input not found')
+
+    rc, out = sh(['eglinfo', '-B'], timeout=30)
+    if rc == 127:
+        rc, out = sh(['glxinfo', '-B'], timeout=30)
+    rend = re.findall(r'(?:OpenGL renderer string|renderer):\s*(.+)', out)
+    gpu = [x for x in rend if re.search(r'Adreno|FD8|freedreno|turnip', x, re.I)]
+    r.add('gpu.renderer', PASS if gpu else FAIL, (gpu or rend or [out[-120:]])[0])
+
+    ok, ifc = net_ok(timeout=5)
+    r.add('wifi.ath12k', PASS if ok else FAIL, f'interface {ifc} up' if ok else 'no ath12k interface up')
+    r.add('bluetooth.powered', PASS if bt_powered(5) else FAIL, '')
+
+    names = {os.path.basename(d): rd(f'{d}/name') for d in glob.glob('/sys/class/video4linux/video*')}
+    dec = [k for k, v in names.items() if v == 'qcom-iris-decoder']
+    enc = [k for k, v in names.items() if v == 'qcom-iris-encoder']
+    r.add('video.nodes', PASS if dec and enc else FAIL, f'decoder={dec} encoder={enc}')
+
+    for name, path in (('regulator_summary.txt', '/sys/kernel/debug/regulator/regulator_summary'),
+                       ('qcom_stats.json', None), ('suspend_stats.json', None)):
+        if path:
+            txt = sudo_rd(path)
+            r.file(name, txt)
+            r.add('snapshot.regulators', PASS if txt else INCON,
+                  'saved; diff with `compare`' if txt else 'debugfs not readable')
+        elif name == 'qcom_stats.json':
+            r.file(name, json.dumps(qcom_stats(), indent=1))
+        else:
+            r.file(name, json.dumps(suspend_stats(), indent=1))
+    r.add('info.mem_sleep', PASS, rd('/sys/power/mem_sleep', ''))
+    return r.summary()
+
+
+# ------------------------------------------------------------------ video
+V4L2_CAPTURE_MPLANE = 9
+
+
+def _ioc(d, t, nr, size):
+    return (d << 30) | (size << 16) | (ord(t) << 8) | nr
+
+
+def decoder_max_buffers(node):
+    """VIDIOC_CREATE_BUFS with count=0 reports max_num_buffers (Linux 6.10+)."""
+    fmt = bytearray(208)
+    struct.pack_into('<I', fmt, 0, V4L2_CAPTURE_MPLANE)
+    cb = bytearray(256)
+    struct.pack_into('<III', cb, 0, 0, 0, 1)            # index, count=0, MMAP
+    with open(node, 'rb+', buffering=0) as f:
+        fcntl.ioctl(f, _ioc(3, 'V', 4, 208), fmt)       # VIDIOC_G_FMT
+        cb[16:16 + 208] = fmt
+        fcntl.ioctl(f, _ioc(3, 'V', 92, 256), cb)       # VIDIOC_CREATE_BUFS
+    caps, _flags, maxn = struct.unpack_from('<III', cb, 224)
+    return maxn if caps & (1 << 7) else None
+
+
+def ivf_concat(a, b, out):
+    da, db = Path(a).read_bytes(), Path(b).read_bytes()
+    hdr = bytearray(da[:32])
+    frames = 0
+    body = bytearray()
+    for d in (da, db):
+        off = 32
+        while off + 12 <= len(d):
+            size = struct.unpack_from('<I', d, off)[0]
+            chunk = bytearray(d[off:off + 12 + size])
+            struct.pack_into('<Q', chunk, 4, frames)
+            body += chunk
+            frames += 1
+            off += 12 + size
+    struct.pack_into('<I', hdr, 24, frames)
+    Path(out).write_bytes(bytes(hdr) + bytes(body))
+    return frames
+
+
+def gst_count(src, dec, tmp):
+    """Decode through the V4L2 decoder and count frames scaled to 160x120 I420."""
+    out = tmp / f'out-{Path(src).stem}.yuv'
+    out.unlink(missing_ok=True)
+    parse = {'v4l2h264dec': 'h264parse', 'v4l2vp9dec': 'ivfparse ! vp9parse'}[dec]
+    pipe = (f'filesrc location={src} ! {parse} ! {dec} ! videoconvert ! videoscale ! '
+            f'video/x-raw,format=I420,width=160,height=120 ! filesink location={out}')
+    rc, log = sh(['gst-launch-1.0', '-q'] + shlex.split(pipe), timeout=90)
+    n = out.stat().st_size // (160 * 120 * 3 // 2) if out.exists() else 0
+    return rc, n, log[-300:]
+
+
+def cmd_video(a):
+    r = Run('video')
+    names = {f'/dev/{os.path.basename(d)}': rd(f'{d}/name') for d in glob.glob('/sys/class/video4linux/video*')}
+    dec = next((k for k, v in names.items() if v == 'qcom-iris-decoder'), None)
+    enc = next((k for k, v in names.items() if v == 'qcom-iris-encoder'), None)
+    if not dec or not enc:
+        r.add('video.nodes', FAIL, f'decoder={dec} encoder={enc}')
+        return r.summary()
+
+    # 35c2438820: H.264/HEVC loop filter controls on the HFI gen2 encoder.
+    rc, out = sh(['v4l2-ctl', '-d', enc, '--list-ctrls-menus'], timeout=20)
+    lf = sorted(set(re.findall(r'^\s*(\w*(?:loop_filter|deblock)\w*)', out, re.M | re.I)))
+    r.add('pick.iris-enc-loop-filter', PASS if lf else FAIL,
+          ', '.join(lf) if lf else 'no loop filter controls (expected on b100)', controls=lf)
+
+    # 63a7e3e24b: decoder CAPTURE queue may hold up to 64 buffers.
+    try:
+        maxn = decoder_max_buffers(dec)
+        r.add('pick.iris-capture-pool', INCON if maxn is None else (PASS if maxn >= 64 else FAIL),
+              f'max_num_buffers={maxn} (expect 64 on b100, 32 before)', max_num_buffers=maxn)
+    except OSError as e:
+        r.add('pick.iris-capture-pool', INCON, f'ioctl failed: {e}')
+
+    with tempfile.TemporaryDirectory(dir=r.dir) as t:
+        tmp = Path(t)
+        mk = lambda size, enc_args, out: sh(
+            ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'lavfi', '-i',
+             f'testsrc2=size={size}:rate=30', '-frames:v', '30'] + enc_args + [str(tmp / out)], timeout=120)
+        # 0617a53fb5: the drain at a resolution change must not end playback early.
+        h = ['-c:v', 'libx264', '-g', '30', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264']
+        if mk('320x240', h, 'a.h264')[0] == 0 and mk('640x480', h, 'b.h264')[0] == 0:
+            (tmp / 'ab.h264').write_bytes((tmp / 'a.h264').read_bytes() + (tmp / 'b.h264').read_bytes())
+            rc, n, log = gst_count(tmp / 'ab.h264', 'v4l2h264dec', tmp)
+            r.add('pick.iris-h264-res-change', PASS if n == 60 else FAIL,
+                  f'{n}/60 frames decoded (rc={rc})', frames=n, log=log)
+        else:
+            r.add('pick.iris-h264-res-change', INCON, 'ffmpeg could not make the H.264 clips')
+        # 13a063b586 (VP9 timestamps) has no direct trigger: regression check only.
+        v = ['-c:v', 'libvpx-vp9', '-b:v', '300k', '-g', '30', '-f', 'ivf']
+        if mk('320x240', v, 'a.ivf')[0] == 0 and mk('640x480', v, 'b.ivf')[0] == 0:
+            ivf_concat(tmp / 'a.ivf', tmp / 'b.ivf', tmp / 'ab.ivf')
+            rc, n, log = gst_count(tmp / 'ab.ivf', 'v4l2vp9dec', tmp)
+            r.add('regress.iris-vp9-res-change', PASS if n == 60 else FAIL,
+                  f'{n}/60 frames decoded (rc={rc})', frames=n, log=log)
+        else:
+            r.add('regress.iris-vp9-res-change', INCON, 'ffmpeg could not make the VP9 clips')
+        out = tmp / 'enc.h264'
+        rc, log = sh(['gst-launch-1.0', '-q', 'videotestsrc', 'num-buffers=60', '!',
+                      'video/x-raw,format=NV12,width=640,height=480,framerate=30/1', '!',
+                      'v4l2h264enc', '!', 'h264parse', '!', 'filesink', f'location={out}'], timeout=60)
+        size = out.stat().st_size if out.exists() else 0
+        if size:
+            # The encoder output is judged by ffprobe (software), so a decoder
+            # problem does not hide an encoder result.
+            rc3, probe = sh(['ffprobe', '-v', 'error', '-count_frames', '-show_entries',
+                             'stream=nb_read_frames', '-of', 'csv=p=0', str(out)], timeout=60)
+            sw = int(probe.strip() or 0) if probe.strip().isdigit() else 0
+            r.add('regress.iris-h264-encode', PASS if sw == 60 else FAIL,
+                  f'encoded {size} bytes; ffprobe reads {sw}/60 frames', frames=sw)
+            rc2, n, log2 = gst_count(out, 'v4l2h264dec', tmp)
+            r.add('regress.iris-hw-roundtrip', PASS if n == 60 else FAIL,
+                  f'hardware decoder reads {n}/60 frames of the hardware-encoded (Baseline) stream',
+                  frames=n, log=log2)
+        else:
+            r.add('regress.iris-h264-encode', FAIL, f'encoder produced no output: {log[-200:]}')
+    c = dmesg_counts()
+    r.add('dmesg.iris', PASS if not c['oops'] else FAIL, f'iris_err={c["iris_err"]} oops={c["oops"]}', **c)
+    return r.summary()
+
+
+# ------------------------------------------------------------------ display
+def mutter_power(mode):
+    return sh(['gdbus', 'call', '--session', '--dest', 'org.gnome.Mutter.DisplayConfig',
+               '--object-path', '/org/gnome/Mutter/DisplayConfig', '--method',
+               'org.freedesktop.DBus.Properties.Set', 'org.gnome.Mutter.DisplayConfig',
+               'PowerSaveMode', f'<int32 {mode}>'], timeout=15)
+
+
+def cmd_display(a):
+    """32bf5e5fd7: the DPU OPP vote comes back before its clocks on unblank."""
+    r = Run('display')
+    before = dmesg_counts()
+    r.pending('display.blank-cycles')
+    fails = 0
+    for i in range(a.cycles):
+        c0 = dmesg_counts()
+        rc1, o1 = mutter_power(3)
+        time.sleep(a.off)
+        rc2, o2 = mutter_power(0)
+        time.sleep(4)
+        d = delta(c0, dmesg_counts())
+        bad = {k: v for k, v in d.items() if k in ('dpu_vblank', 'dpu_err', 'oops')}
+        if rc1 or rc2:
+            r.add(f'display.cycle{i + 1}', INCON, f'Mutter D-Bus call failed: {(o1 + o2)[-200:]}')
+            break
+        fails += bool(bad)
+        r.add(f'display.cycle{i + 1}', FAIL if bad else PASS, f'new {bad}' if bad else 'no DPU errors', **d)
+    r.done()
+    d = delta(before, dmesg_counts())
+    r.add('display.total', FAIL if fails else PASS, f'{fails}/{a.cycles} cycles with DPU errors', **d)
+    return r.summary()
+
+
+# ------------------------------------------------------------------ suspend
+def one_suspend(r, label, seconds, expect, prompt=None, lid_open_expected=None):
+    """Arm the RTC, suspend through systemd, attribute the wake."""
+    st0, ws0, q0, c0 = suspend_stats(), wakeup_sources(), qcom_stats(), dmesg_counts()
+    s0 = suspended_seconds()
+    sh(['rtcwake', '-m', 'disable'], sudo=True)
+    rc, out = sh(['rtcwake', '-m', 'no', '-s', str(seconds)], sudo=True)
+    if rc:
+        r.add(label, INCON, f'rtcwake failed: {out[-200:]}')
+        return None
+    r.pending(label, seconds=seconds)
+    if prompt:
+        print(prompt, flush=True)
+    rc, out = sh(['systemctl', 'suspend'], timeout=30)
+    if rc:
+        r.add(label, INCON, f'systemctl suspend failed: {out[-200:]}')
+        r.done()
+        return None
+    end = time.time() + seconds + 120
+    while time.time() < end:
+        st = suspend_stats()
+        if st.get('success') != st0.get('success') or st.get('fail') != st0.get('fail'):
+            break
+        time.sleep(1)
+    time.sleep(3)
+    r.done()
+    sh(['rtcwake', '-m', 'disable'], sudo=True)
+    st1, ws1, q1 = suspend_stats(), wakeup_sources(), qcom_stats()
+    slept = round(suspended_seconds() - s0, 1)
+    irq, irqname = wake_irq()
+    woke_by = {n: ws1[n]['wakeup_count'] - ws0.get(n, {}).get('wakeup_count', 0)
+               for n in ws1 if ws1[n]['wakeup_count'] != ws0.get(n, {}).get('wakeup_count', 0)}
+    qd = {k: {'count': q1[k]['count'] - q0.get(k, {}).get('count', 0),
+              'duration_s': round(q1[k]['duration_s'] - q0.get(k, {}).get('duration_s', 0), 1)}
+          for k in q1}
+    cd = delta(c0, dmesg_counts())
+    data = dict(slept_s=slept, wake_irq=irq, wake_irq_name=irqname, wakeup_count_delta=woke_by,
+                qcom_stats_delta=qd, dmesg_delta=cd, suspend_stats_before=st0, suspend_stats_after=st1)
+    ok_suspend = st1.get('success') != st0.get('success')
+    return dict(ok=ok_suspend, failed=st1.get('fail') != st0.get('fail'),
+                last_failed_dev=st1.get('last_failed_dev'), **data)
+
+
+def judge_rtc_cycle(r, label, res, seconds):
+    if res is None:
+        return
+    d = res
+    if not d['ok']:
+        r.add(label, FAIL, f'suspend did not complete; last_failed_dev={d["last_failed_dev"]}', **d)
+        return
+    if 'gpio-keys' in d['wakeup_count_delta']:
+        r.add(label, FAIL, f'spurious lid (gpio-keys) wake after {d["slept_s"]}s, lid open (f79ee4a21e target)', **d)
+        return
+    name = d['wake_irq_name'] or ''
+    if re.search(r'pwrkey|pon', name):
+        r.add(label, INCON, f'woken by the power key after {d["slept_s"]}s', **d)
+        return
+    if not re.search(r'rtc', name) or d['slept_s'] < 0.8 * seconds:
+        r.add(label, FAIL, f'early wake after {d["slept_s"]}s by {name or "unknown"}', **d)
+        return
+    if d['dmesg_delta'].get('oops'):
+        r.add(label, FAIL, 'oops during the cycle', **d)
+        return
+    cx = d['qcom_stats_delta'].get('cxsd', {})
+    if cx and cx.get('count', 0) == 0:
+        r.add(label, INCON, f'RTC wake after {d["slept_s"]}s, but no CX collapse (cxsd +0)', **d)
+        return
+    r.add(label, PASS, f'RTC wake after {d["slept_s"]}s; cxsd {cx}; ddr {d["qcom_stats_delta"].get("ddr")}', **d)
+
+
+def with_mode(mode, fn):
+    orig = mem_sleep_get()
+    if mode and mode != orig and not mem_sleep_set(mode):
+        sys.exit(f'cannot set mem_sleep to {mode}')
+    try:
+        return fn()
+    finally:
+        if orig and mode and mode != orig:
+            mem_sleep_set(orig)
+
+
+def cmd_suspend(a):
+    need_sudo()
+    r = Run(f'suspend-{a.mode}')
+    r.meta['mem_sleep'] = a.mode
+    closed = lid_closed()
+    if closed:
+        sys.exit('Open the keyboard cover first. This test needs the lid open.')
+    print(f'{a.cycles} cycles of {a.seconds}s in {a.mode}. Keep the cover open and do not '
+          'touch the tablet. USB power blocks AOSS sleep (aosd +0 is expected then).')
+
+    def body():
+        for i in range(a.cycles):
+            res = one_suspend(r, f'suspend.{a.mode}.cycle{i + 1}', a.seconds, 'rtc')
+            judge_rtc_cycle(r, f'suspend.{a.mode}.cycle{i + 1}', res, a.seconds)
+            ok, ifc = net_ok(60)
+            r.add(f'resume.wifi.cycle{i + 1}', PASS if ok else FAIL, f'{ifc} up' if ok else 'Wi-Fi not back in 60s')
+            r.add(f'resume.bluetooth.cycle{i + 1}', PASS if bt_powered(30) else FAIL, '')
+            time.sleep(a.gap)
+    with_mode(a.mode, body)
+    return r.summary()
+
+
+# ------------------------------------------------------------------ bluetooth
+def cmd_bt(a):
+    """2537f0506b: power off and on inside 2 s must leave a working controller."""
+    if not a.yes:
+        sys.exit('This disconnects the pens, the Magic Mouse and audio. Run again with --yes.')
+    r = Run('bt-cycle')
+    c0 = dmesg_counts()
+    fails = 0
+    for i in range(a.cycles):
+        r.pending(f'bt.cycle{i + 1}')
+        sh(['bluetoothctl', 'power', 'off'], timeout=15)
+        time.sleep(a.gap)
+        sh(['bluetoothctl', 'power', 'on'], timeout=15)
+        up = bt_powered(15)
+        rc, out = sh(['bluetoothctl', '--timeout', '6', 'scan', 'on'], timeout=20)
+        seen = len(re.findall(r'\[NEW\] Device', out))
+        ok = up and rc in (0, 124)
+        fails += not ok
+        r.add(f'bt.cycle{i + 1}', PASS if ok else FAIL, f'powered={up} scan rc={rc} new devices={seen}')
+    r.done()
+    d = delta(c0, dmesg_counts())
+    r.add('bt.dmesg', FAIL if d.get('bt_err') or d.get('oops') else PASS, f'new {d}', **d)
+    return r.summary()
+
+
+# ------------------------------------------------------------------ manual
+def cmd_manual(a):
+    need_sudo()
+    r = Run(f'manual-{a.test}')
+
+    def lid():
+        input('Lid wake. Press Enter, then close the cover within 10 s. Open it again '
+              'after about 20 s.')
+        time.sleep(10)
+        if not lid_closed():
+            r.add('manual.lid-wake', INCON, 'cover was not closed')
+            return
+        res = one_suspend(r, 'manual.lid-wake', 120, 'lid')
+        if res:
+            name = res['wake_irq_name'] or ''
+            ok = 'gpio-keys' in res['wakeup_count_delta'] or re.search(r'gpio|Cover|lid', name, re.I)
+            r.add('manual.lid-wake', PASS if ok and res['slept_s'] < 100 else FAIL,
+                  f'woke after {res["slept_s"]}s by {name}', **res)
+
+    def lid_entry():
+        input('Lid during suspend entry (c7faa89465). Close the cover, then press Enter. '
+              'Open the cover when you see OPEN NOW.')
+        if not lid_closed():
+            r.add('manual.lid-entry', INCON, 'cover was not closed')
+            return
+        res = one_suspend(r, 'manual.lid-entry', 60, 'lid', prompt='>>> OPEN NOW <<<')
+        if res:
+            aborted = res['failed'] or not res['ok']
+            ok = aborted or res['slept_s'] < 15
+            r.add('manual.lid-entry', PASS if ok else FAIL,
+                  f'{"suspend aborted" if aborted else "slept " + str(res["slept_s"]) + "s"}; '
+                  f'expected a quick wake, not the 60 s RTC alarm', **res)
+
+    def unplug():
+        input('USB unplug in s2idle (e795ae8632). Connect a USB-C cable to a charger or PC, '
+              'then press Enter. Unplug it when you see UNPLUG NOW. If the tablet resets, '
+              'run `erhai-ktest status` after the reboot.')
+        res = one_suspend(r, 'manual.usb-unplug-s2idle', 60, 'rtc', prompt='>>> UNPLUG NOW <<<')
+        if res:
+            r.add('manual.usb-unplug-s2idle', PASS if res['ok'] else INCON,
+                  f'same boot_id, resumed after {res["slept_s"]}s by {res["wake_irq_name"]}', **res)
+
+    def power_key():
+        input('Power-key wake. Press Enter. When the screen goes off, wait 10 s, then press the power key.')
+        res = one_suspend(r, 'manual.power-key', 120, 'pwrkey')
+        if res:
+            name = res['wake_irq_name'] or ''
+            r.add('manual.power-key', PASS if re.search(r'pwrkey|pon', name) else FAIL,
+                  f'woke after {res["slept_s"]}s by {name}', **res)
+
+    tests = {'lid': lid, 'lid-entry': lid_entry, 'unplug': unplug, 'power-key': power_key}
+    with_mode(a.mode, tests[a.test])
+    return r.summary()
+
+
+# ------------------------------------------------------------------ compare
+def cmd_compare(a):
+    A, B = Path(a.run_a), Path(a.run_b)
+    ja, jb = (json.loads((p / 'results.json').read_text()) for p in (A, B))
+    print(f'A: {ja["meta"]["package"]} {ja["meta"]["build_id"][:12]} ({A.name})')
+    print(f'B: {jb["meta"]["package"]} {jb["meta"]["build_id"][:12]} ({B.name})')
+    ra = {x['id']: x for x in ja['results']}
+    rb = {x['id']: x for x in jb['results']}
+    rank = {PASS: 3, SKIP: 2, INCON: 1, FAIL: 0}
+    for cid in sorted(set(ra) | set(rb)):
+        sa = ra.get(cid, {}).get('status', '-')
+        sb = rb.get(cid, {}).get('status', '-')
+        if sa == '-' or sb == '-':
+            tag = 'only-in-' + ('B' if sa == '-' else 'A')
+        elif rank.get(sb, 0) > rank.get(sa, 0):
+            tag = 'FIXED'
+        elif rank.get(sb, 0) < rank.get(sa, 0):
+            tag = 'REGRESSED'
+        else:
+            tag = 'same'
+        print(f'  {tag:<11} {cid:<30} {sa:>13} -> {sb:<13} {rb.get(cid, ra.get(cid, {})).get("detail", "")[:70]}')
+    for name in ('regulator_summary.txt',):
+        fa, fb = A / name, B / name
+        if fa.exists() and fb.exists():
+            norm = lambda t: [re.sub(r'\s+\d+mA|\s+\d+\s*$', '', l) for l in t.splitlines()]
+            diff = list(difflib.unified_diff(norm(fa.read_text()), norm(fb.read_text()), 'A', 'B', lineterm=''))
+            (B / f'diff-{name}').write_text('\n'.join(diff))
+            print(f'  {name}: {len([l for l in diff if l[:1] in "+-" and l[:3] not in ("+++", "---")])} '
+                  f'changed lines -> {B / ("diff-" + name)}')
+    return 0
+
+
+def cmd_status(a):
+    if not PENDING.exists():
+        print('no unfinished step')
+    return 0
+
+
+# ------------------------------------------------------------------ main
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = p.add_subparsers(dest='cmd', required=True)
+    sp.add_parser('smoke').set_defaults(fn=cmd_smoke)
+    sp.add_parser('video').set_defaults(fn=cmd_video)
+    d = sp.add_parser('display')
+    d.add_argument('--cycles', type=int, default=10)
+    d.add_argument('--off', type=float, default=5, help='seconds blank per cycle')
+    d.set_defaults(fn=cmd_display)
+    s = sp.add_parser('suspend')
+    s.add_argument('--mode', choices=['s2idle', 'deep'], default='s2idle')
+    s.add_argument('--cycles', type=int, default=5)
+    s.add_argument('--seconds', type=int, default=60)
+    s.add_argument('--gap', type=int, default=10, help='seconds awake between cycles')
+    s.set_defaults(fn=cmd_suspend)
+    b = sp.add_parser('bt-cycle')
+    b.add_argument('--yes', action='store_true')
+    b.add_argument('--cycles', type=int, default=10)
+    b.add_argument('--gap', type=float, default=1.0, help='seconds off (the bug needs < 2 s)')
+    b.set_defaults(fn=cmd_bt)
+    m = sp.add_parser('manual')
+    m.add_argument('test', choices=['lid', 'lid-entry', 'unplug', 'power-key'])
+    m.add_argument('--mode', choices=['s2idle', 'deep'], default='s2idle')
+    m.set_defaults(fn=cmd_manual)
+    c = sp.add_parser('compare')
+    c.add_argument('run_a')
+    c.add_argument('run_b')
+    c.set_defaults(fn=cmd_compare)
+    sp.add_parser('status').set_defaults(fn=cmd_status)
+    a = p.parse_args()
+    if a.cmd != 'compare':
+        ROOT.mkdir(exist_ok=True)
+        check_pending()
+    sys.exit(a.fn(a))
+
+
+if __name__ == '__main__':
+    main()

@@ -50,3 +50,8 @@ NO_PULL=1 DEB_REV=<n> ./build-kernel.sh
   same `+b<n>` suffix will otherwise replace this one.
 - The release string stays `7.3.6-sm8750-themojoman`, so packages that ship
   modules for that release (for example the camera `v4l2loopback`) still load.
+
+## Tests
+
+`opd2415-tests/` holds the source checks (`test_tree.py`) and the on-device
+runner (`erhai-ktest`). Its README gives the before/after workflow.
