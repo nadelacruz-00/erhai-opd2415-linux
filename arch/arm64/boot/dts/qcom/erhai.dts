@@ -1949,6 +1949,17 @@
  */
 &adsp_rpc_remote_heap_mem {
 	alloc-ranges = <0x00 0xa5000000 0x00 0x02000000>;
+	/*
+	 * opd2415: not reusable. The ADSP fastrpc node has qcom,vmids, so
+	 * fastrpc_init_reserved_mem() hyp-assigns this whole region to
+	 * LPASS + ADSP_HEAP at probe. As reusable CMA the page allocator still
+	 * lent those pages to movable allocations (THP), and the first write
+	 * (clear_page) took a synchronous external abort: helium, curl and a
+	 * modprobe helper died at 0xa6c0xxxx. The stuck helper then made every
+	 * suspend fail at freeze with -EAGAIN. no-map keeps the kernel off it.
+	 */
+	/delete-property/ reusable;
+	no-map;
 };
 
 /*
