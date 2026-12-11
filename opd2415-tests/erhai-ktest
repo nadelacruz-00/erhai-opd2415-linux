@@ -142,7 +142,7 @@ def wakeup_sources():
 
 def qcom_stats():
     res = {}
-    for sub in ('cxsd', 'ddr', 'aosd'):
+    for sub in ('apss', 'cxsd', 'ddr', 'aosd'):
         txt = sudo_rd(f'/sys/kernel/debug/qcom_stats/{sub}')
         if txt is None:
             continue
@@ -592,6 +592,7 @@ def one_suspend(r, label, seconds, expect, prompt=None, lid_open_expected=None):
     r.pending(label, seconds=seconds)
     if prompt:
         print(prompt, flush=True)
+    t_start = int(time.time()) - 1
     rc, out = sh(['systemctl', 'suspend'], timeout=30)
     if rc:
         r.add(label, INCON, f'systemctl suspend failed: {out[-200:]}')
@@ -615,7 +616,9 @@ def one_suspend(r, label, seconds, expect, prompt=None, lid_open_expected=None):
               'duration_s': round(q1[k]['duration_s'] - q0.get(k, {}).get('duration_s', 0), 1)}
           for k in q1}
     cd = delta(c0, dmesg_counts())
-    data = dict(slept_s=slept, wake_irq=irq, wake_irq_name=irqname, wakeup_count_delta=woke_by,
+    _, jl = sh(['journalctl', '-k', '--no-pager', '-q', '--since', f'@{t_start}'], timeout=30)
+    modes = re.findall(r'PM: suspend entry \((\w+)\)', jl or '')
+    data = dict(entered_mode=modes[-1] if modes else None, slept_s=slept, wake_irq=irq, wake_irq_name=irqname, wakeup_count_delta=woke_by,
                 qcom_stats_delta=qd, dmesg_delta=cd, suspend_stats_before=st0, suspend_stats_after=st1)
     ok_suspend = st1.get('success') != st0.get('success')
     return dict(ok=ok_suspend, failed=st1.get('fail') != st0.get('fail'),
@@ -642,20 +645,29 @@ def judge_rtc_cycle(r, label, res, seconds):
     if d['dmesg_delta'].get('oops'):
         r.add(label, FAIL, 'oops during the cycle', **d)
         return
-    cx = d['qcom_stats_delta'].get('cxsd', {})
-    if cx and cx.get('count', 0) == 0:
-        r.add(label, INCON, f'RTC wake after {d["slept_s"]}s, but no CX collapse (cxsd +0)', **d)
+    want = r.meta.get('mem_sleep')
+    if want and d.get('entered_mode') and d['entered_mode'] != want:
+        r.add(label, INCON, f'asked for {want}, but the kernel entered {d["entered_mode"]}', **d)
         return
-    r.add(label, PASS, f'RTC wake after {d["slept_s"]}s; cxsd {cx}; ddr {d["qcom_stats_delta"].get("ddr")}', **d)
+    q = d['qcom_stats_delta']
+    r.add(label, PASS, f'RTC wake after {d["slept_s"]}s in {d.get("entered_mode")}; '
+          f'apss +{q.get("apss", {}).get("count")}, cxsd +{q.get("cxsd", {}).get("count")}', **d)
 
 
 def with_mode(mode, fn):
     orig = mem_sleep_get()
     if mode and mode != orig and not mem_sleep_set(mode):
         sys.exit(f'cannot set mem_sleep to {mode}')
+    # /usr/local/sbin/erhai-suspend-gnome.sh writes MEM_STATE (default deep)
+    # to mem_sleep itself; its documented override is the manager environment.
+    hook = bool(mode) and Path('/usr/local/sbin/erhai-suspend-gnome.sh').exists()
+    if hook:
+        sh(['systemctl', 'set-environment', f'MEM_STATE={mode}'], sudo=True)
     try:
         return fn()
     finally:
+        if hook:
+            sh(['systemctl', 'unset-environment', 'MEM_STATE'], sudo=True)
         if orig and mode and mode != orig:
             mem_sleep_set(orig)
 
@@ -682,6 +694,12 @@ def cmd_suspend(a):
             r.add(f'resume.bluetooth.cycle{i + 1}', PASS if bt_powered(30) else FAIL, '')
             time.sleep(a.gap)
     with_mode(a.mode, body)
+    cx = [x.get('data', x).get('qcom_stats_delta', {}).get('cxsd', {}).get('count', 0)
+          for x in r.results if x['id'].startswith(f'suspend.{a.mode}.cycle')]
+    if cx:
+        n = sum(1 for c in cx if c)
+        r.add(f'suspend.{a.mode}.cx-collapse', PASS if n == len(cx) else FAIL,
+              f'CX collapsed in {n}/{len(cx)} cycles (needs USB power off)')
     return r.summary()
 
 

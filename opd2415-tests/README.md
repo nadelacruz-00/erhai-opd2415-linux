@@ -70,6 +70,8 @@ python3 opd2415-tests/test_tree.py -v
 ## Notes on suspend
 
 - This tablet defaults to `deep`. The gpio-keys picks target `s2idle`, so `suspend` and `manual` set `s2idle` and restore the old value at the end. Use `--mode deep` to test deep.
+- The local hook `/usr/local/sbin/erhai-suspend-gnome.sh` writes `MEM_STATE` (default `deep`) to `mem_sleep` itself. `suspend` and `manual` set `MEM_STATE` with `systemctl set-environment` and remove it at the end. Each cycle records the mode that the kernel entered (`PM: suspend entry (...)`) and gives INCONCLUSIVE on a mismatch.
+- On b8, `cxsd` and `aosd` stay at 0 for the whole boot: CX never collapses (`cx_vote_at_suspend` shows votes held). The cycle result uses the wake source. `suspend.<mode>.cx-collapse` reports CX on its own. `apss` shows that the CPU cluster slept.
 - The script arms the RTC with `rtcwake -m no` and suspends with `systemctl suspend`, so the systemd sleep hooks run. `rtcwake -m mem` skips them.
 - With USB power connected, AOSS does not sleep (`aosd +0`). This is expected.
 - The method (wake IRQ, per-source `wakeup_count`, `qcom_stats` deltas) follows yzddmr6's `docs/SUSPEND.en.md`.
