@@ -25,15 +25,16 @@ Each commit keeps its original author. They are applied in yzddmr6's order.
 | Suspend and wake | `f79ee4a21e`, `c7faa89465` gpio-keys | The lid switch does not end a suspend after CX collapse. A lid opened while suspend starts wakes the tablet. |
 | Suspend and wake | `e795ae8632` dwc3-qcom | No SoC reset when a USB cable is removed during s2idle. |
 | Suspend and wake | `2713a2eea5`, `3fbbe885f8`, `36bdafd4f7`, `020b2ebb54` qcom-pdc | Wake GPIOs get the correct trigger type in the PDC SPI registers. |
-| Suspend and wake | `79eb88c1d4` bq27xxx | Gauge access does not run into system sleep. |
+| Suspend and wake | `79eb88c1d4` bq27xxx | Gauge access does not run into system sleep. Inert on this tablet: no device binds to `bq27xxx-battery` (the battery is `erhai-adsp-bat`). |
 | Display | `32bf5e5fd7` dpu | The core clock OPP vote is restored before the clocks start on resume. |
 | Regulators | `4bad27179a`, `73f05c9877` qcom-rpmh | The boot readback does not change a rail's voltage or mode. |
 | Bluetooth | `2537f0506b` hci_qca | IBS state is reset on power off (WCN7880 fails after a quick off/on). |
 | Wi-Fi | `390334be50` ath12k | MHI is unprepared when power-up fails (memory leak). |
-| GPU | `73d704218e` adreno | Correct drvdata in `adreno_remove()`. |
 | Video | `13a063b586`, `63a7e3e24b`, `0617a53fb5`, `35c2438820` iris | VP9 timestamps, 64-buffer capture pools, drain on resolution change, encoder deblocking controls. |
 
-Not picked yet: the SMP2P sleepstate notifier (`875b9a8335`, `cd1e308146`,
+Not picked: `73d704218e` (adreno_remove) needs
+`msm_gpu_use_separate_drm_dev()` from the GMU series (`6a269e82fc`), which does
+not apply yet. Also not picked: the SMP2P sleepstate notifier (`875b9a8335`, `cd1e308146`,
 `dad425107c`). Its follow-up does not apply cleanly and it was observed only
 on the Xiaomi Pad 8 Pro.
 
