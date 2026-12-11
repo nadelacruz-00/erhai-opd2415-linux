@@ -308,9 +308,24 @@ def need_sudo():
 
 
 # ------------------------------------------------------------------ smoke
+def oops_guard(r):
+    """An oops earlier in this boot (taint D) can leave a task stuck in the D
+    state. A stuck user-mode helper makes every suspend fail at 'freeze' with
+    -EAGAIN after 5 s. Record that, so the run is not read as a kernel result."""
+    taint = int((rd('/proc/sys/kernel/tainted', '0') or '0').strip() or 0)
+    r.meta['taint'] = taint
+    if taint & (1 << 7):
+        r.add('boot.oops-free', INCON,
+              f'taint={taint}: the kernel oopsed earlier in this boot. Reboot, then run again.')
+        return False
+    r.add('boot.oops-free', PASS, f'taint={taint}')
+    return True
+
+
 def cmd_smoke(a):
     need_sudo()
     r = Run('smoke')
+    oops_guard(r)
     cfg = kconfig()
     text = dmesg()
     r.file('dmesg.txt', text)
@@ -649,6 +664,9 @@ def cmd_suspend(a):
     need_sudo()
     r = Run(f'suspend-{a.mode}')
     r.meta['mem_sleep'] = a.mode
+    if not oops_guard(r):
+        print('This boot had an oops (taint D). Suspend results would be invalid. Reboot first.')
+        return r.summary()
     closed = lid_closed()
     if closed:
         sys.exit('Open the keyboard cover first. This test needs the lid open.')
@@ -696,6 +714,9 @@ def cmd_bt(a):
 def cmd_manual(a):
     need_sudo()
     r = Run(f'manual-{a.test}')
+    if not oops_guard(r):
+        print('This boot had an oops (taint D). Reboot first.')
+        return r.summary()
 
     def lid():
         input('Lid wake. Press Enter, then close the cover within 10 s. Open it again '

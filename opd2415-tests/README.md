@@ -18,6 +18,7 @@ python3 opd2415-tests/test_tree.py -v
 - Run it as the desktop user in a terminal of the GNOME session. Run `sudo -v` first. The script uses `sudo -n` for each privileged read.
 - Every external command has a timeout. A hang is a FAIL.
 - Before a step that can reset the tablet, the script writes `~/erhai-ktest/pending.json` with the `boot_id`, and syncs it to disk. If the tablet resets, the next run of any command (or `erhai-ktest status`) records a FAIL for that step.
+- `smoke`, `suspend` and `manual` first check the kernel taint. If the kernel oopsed earlier in the boot (taint bit D), the result is INCONCLUSIVE and `suspend`/`manual` stop. Reboot before you test again. A task stuck after an oops can make every suspend fail at `freeze` with `-EAGAIN`.
 - Results are PASS, FAIL, SKIP (the pick has nothing to act on) or INCONCLUSIVE (the test could not decide).
 - b8 and b100 have the same release string, so they share `/lib/modules/7.3.6-sm8750-themojoman`. Run all baseline tests on b8 **before** you install b100. After the install, a b8 boot loads the b100 modules.
 
