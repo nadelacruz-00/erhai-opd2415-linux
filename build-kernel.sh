@@ -5,8 +5,8 @@
 #   ./build-kernel.sh [branch]
 #
 # Environment:
-#   KERNEL_REPO   git URL of the kernel source   (default: the erhai kernel repo)
-#   BRANCH        branch to build                (default: erhai/7.3.4, or $1)
+#   KERNEL_REPO   git URL of the kernel source   (default: erhai-opd2415-linux)
+#   BRANCH        branch to build                (default: opd2415/7.3.6, or $1)
 #   KERNEL_DIR    where to clone/build           (default: this tree)
 #   PKG_SUFFIX    appended to CONFIG_LOCALVERSION and the package/tar names
 #   JOBS          make -j                        (default: nproc)
@@ -21,8 +21,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
-KERNEL_REPO="${KERNEL_REPO:-https://github.com/themojoman/oneplus-erhai-linux.git}"
-BRANCH="${BRANCH:-${1:-erhai/7.3.4}}"
+KERNEL_REPO="${KERNEL_REPO:-https://github.com/nadelacruz-00/erhai-opd2415-linux.git}"
+BRANCH="${BRANCH:-${1:-opd2415/7.3.6}}"
 KERNEL_DIR="${KERNEL_DIR:-$HERE}"
 DEFCONFIG="erhai_defconfig"
 DTB="erhai.dtb"
