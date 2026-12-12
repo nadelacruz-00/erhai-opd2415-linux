@@ -29,6 +29,8 @@ Each commit keeps its original author. They are applied in yzddmr6's order.
 | Display | `dfd7b23150`, `32bf5e5fd7` dpu | The core clock request is capped at the highest OPP, and the OPP vote is restored before the clocks start on resume. The second needs the first. |
 | Memory | own fix, `erhai.dts` | The ADSP FastRPC remote heap is `no-map`, not reusable CMA. FastRPC gives it to the ADSP at probe, so pages that Linux lent out from it caused synchronous external aborts (b8, 2026-12-11). |
 | Video | own fix, `d7608bb8c46` iris | Dynamic resolution change works: the empty PSC_LAST capture buffer reaches the client, and empty buffers are not requeued during a source change or drain (that requeue made the firmware fail the session). |
+| Bluetooth | own fix, `971cbe0230a`, `2278f8d7313` hci_qca | No "Frame reassembly failed (-84)" at power-on: type-0x34 PERI replies are framed exactly, an unclaimed one (the chip sends the TME-L NAK twice) is logged and dropped, and the byte received during the 8 Mbaud switch is dropped. |
+| Bluetooth | own fix, `898f437fc92`, `7a2e6383d88`, `e1bb6840452` hci_qca | Power-on is about 3 s faster (4.3 s to 1.4 s): the wait after PeriReset is 100 ms, because the chip never sends "Peri Patching Completed". Runtime knobs in `/sys/module/hci_uart/parameters/`: `erhai_peri_reset_wait_ms` (100), `erhai_tmel` (Y), `erhai_peri_init` (Y; N breaks Bluetooth). |
 | Regulators | `4bad27179a`, `73f05c9877` qcom-rpmh | The boot readback does not change a rail's voltage or mode. |
 | Bluetooth | `2537f0506b` hci_qca | IBS state is reset on power off (WCN7880 fails after a quick off/on). |
 | Wi-Fi | `390334be50` ath12k | MHI is unprepared when power-up fails (memory leak). |
