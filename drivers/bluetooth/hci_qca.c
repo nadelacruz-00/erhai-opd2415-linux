@@ -98,10 +98,14 @@ static bool erhai_peri_init = true;
 module_param(erhai_peri_init, bool, 0644);
 MODULE_PARM_DESC(erhai_peri_init, "WCN7880: run the PERI/TME-L bring-up (default: true)");
 
-/* erhai: time to wait after PeriReset for "Peri Patching Completed" */
-static unsigned int erhai_peri_reset_wait_ms = 3000;
+/*
+ * erhai: time to wait after PeriReset for "Peri Patching Completed". The chip
+ * never sends that event (btmon shows no frame at all), and 0-100 ms works as
+ * well as 3000 ms (16 + 10 power cycles), so wait only 100 ms.
+ */
+static unsigned int erhai_peri_reset_wait_ms = 100;
 module_param(erhai_peri_reset_wait_ms, uint, 0644);
-MODULE_PARM_DESC(erhai_peri_reset_wait_ms, "WCN7880: wait after PeriReset in ms (default: 3000)");
+MODULE_PARM_DESC(erhai_peri_reset_wait_ms, "WCN7880: wait after PeriReset in ms (default: 100)");
 
 /* erhai: run the TME-L part of the bring-up */
 static bool erhai_tmel = true;
