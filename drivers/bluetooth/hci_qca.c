@@ -88,6 +88,15 @@
  */
 #define QCA_PERI_TX_TYPE		0x31
 #define QCA_PERI_RX_TYPE		0x34
+
+/*
+ * erhai: 1 = run the PERI/TME-L bring-up before the main firmware download
+ * (default), 0 = skip it. Writable at runtime; the next power-on of the
+ * controller uses the new value.
+ */
+static bool erhai_peri_init = true;
+module_param(erhai_peri_init, bool, 0644);
+MODULE_PARM_DESC(erhai_peri_init, "WCN7880: run the PERI/TME-L bring-up (default: true)");
 #define QCA_PERI_MARKER_TMEL		0xfff0	/* tmel_peach_20.elf */
 #define QCA_PERI_MARKER_PERI		0xfff1	/* BRAHMA peri patch/NVM */
 #define QCA_PERI_FLAG			0x03	/* buf[6]: log-enabled */
@@ -2628,8 +2637,12 @@ retry:
 	 * type-0x31 sub-protocol before the standard flow, otherwise the main
 	 * type-0x01 firmware download never finalizes (see qca_tmel_patch_seq).
 	 */
-	if (qcadev && qcadev->tmel_patch)
-		qca_tmel_patch_seq(hu);
+	if (qcadev && qcadev->tmel_patch) {
+		if (READ_ONCE(erhai_peri_init))
+			qca_tmel_patch_seq(hu);
+		else
+			bt_dev_info(hdev, "QCA-PERI: bring-up skipped (erhai_peri_init=0)");
+	}
 
 	switch (soc_type) {
 	case QCA_WCN3950:
