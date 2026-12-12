@@ -97,6 +97,16 @@
 static bool erhai_peri_init = true;
 module_param(erhai_peri_init, bool, 0644);
 MODULE_PARM_DESC(erhai_peri_init, "WCN7880: run the PERI/TME-L bring-up (default: true)");
+
+/* erhai: time to wait after PeriReset for "Peri Patching Completed" */
+static unsigned int erhai_peri_reset_wait_ms = 3000;
+module_param(erhai_peri_reset_wait_ms, uint, 0644);
+MODULE_PARM_DESC(erhai_peri_reset_wait_ms, "WCN7880: wait after PeriReset in ms (default: 3000)");
+
+/* erhai: run the TME-L part of the bring-up */
+static bool erhai_tmel = true;
+module_param(erhai_tmel, bool, 0644);
+MODULE_PARM_DESC(erhai_tmel, "WCN7880: run the TME-L download and ActivateSS (default: true)");
 #define QCA_PERI_MARKER_TMEL		0xfff0	/* tmel_peach_20.elf */
 #define QCA_PERI_MARKER_PERI		0xfff1	/* BRAHMA peri patch/NVM */
 #define QCA_PERI_FLAG			0x03	/* buf[6]: log-enabled */
@@ -2455,7 +2465,8 @@ static void qca_peri_reset(struct hci_uart *hu)
 	int ret = qca_peri_xfer(hu, f, sizeof(f));
 
 	qca_peri_check_reply(hu, ret, QCA_PERI_MARKER_PERI, "PeriReset");
-	qca_peri_wait_async(hu, "Peri Patching Completed", QCA_PERI_DL_CMPL_MS);
+	qca_peri_wait_async(hu, "Peri Patching Completed",
+			    READ_ONCE(erhai_peri_reset_wait_ms));
 }
 
 /* Stream the PERI NVM (brhperinv20.bin) on the same FFF0 channel as the patch. */
@@ -2528,6 +2539,11 @@ static void qca_tmel_patch_seq(struct hci_uart *hu)
 	 */
 	qca_peri_wakeup_soc(hu);
 	qca_peri_patch_download(hu);
+
+	if (!READ_ONCE(erhai_tmel)) {
+		bt_dev_info(hdev, "QCA-TMEL: skipped (erhai_tmel=0)");
+		return;
+	}
 
 	/*
 	 * TmelSocInit: Arbitrate -> GETVER -> stream tmel_peach_20.elf -> async
