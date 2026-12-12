@@ -28,6 +28,7 @@ Each commit keeps its original author. They are applied in yzddmr6's order.
 | Suspend and wake | `79eb88c1d4` bq27xxx | Gauge access does not run into system sleep. Inert on this tablet: no device binds to `bq27xxx-battery` (the battery is `erhai-adsp-bat`). |
 | Display | `dfd7b23150`, `32bf5e5fd7` dpu | The core clock request is capped at the highest OPP, and the OPP vote is restored before the clocks start on resume. The second needs the first. |
 | Memory | own fix, `erhai.dts` | The ADSP FastRPC remote heap is `no-map`, not reusable CMA. FastRPC gives it to the ADSP at probe, so pages that Linux lent out from it caused synchronous external aborts (b8, 2026-12-11). |
+| Video | own fix, `d7608bb8c46` iris | Dynamic resolution change works: the empty PSC_LAST capture buffer reaches the client, and empty buffers are not requeued during a source change or drain (that requeue made the firmware fail the session). |
 | Regulators | `4bad27179a`, `73f05c9877` qcom-rpmh | The boot readback does not change a rail's voltage or mode. |
 | Bluetooth | `2537f0506b` hci_qca | IBS state is reset on power off (WCN7880 fails after a quick off/on). |
 | Wi-Fi | `390334be50` ath12k | MHI is unprepared when power-up fails (memory leak). |
