@@ -464,11 +464,13 @@ def ivf_concat(a, b, out):
     return frames
 
 
-def gst_count(src, dec, tmp):
+def gst_count(src, dec, tmp, fix_caps=''):
     """Decode through the V4L2 decoder and count frames scaled to 160x120 I420."""
     out = tmp / f'out-{Path(src).stem}.yuv'
     out.unlink(missing_ok=True)
     parse = {'v4l2h264dec': 'h264parse', 'v4l2vp9dec': 'ivfparse ! vp9parse'}[dec]
+    if fix_caps:
+        parse += f' ! capssetter caps={fix_caps}'
     pipe = (f'filesrc location={src} ! {parse} ! {dec} ! videoconvert ! videoscale ! '
             f'video/x-raw,format=I420,width=160,height=120 ! filesink location={out}')
     rc, log = sh(['gst-launch-1.0', '-q'] + shlex.split(pipe), timeout=90)
@@ -535,10 +537,14 @@ def cmd_video(a):
             sw = int(probe.strip() or 0) if probe.strip().isdigit() else 0
             r.add('regress.iris-h264-encode', PASS if sw == 60 else FAIL,
                   f'encoded {size} bytes; ffprobe reads {sw}/60 frames', frames=sw)
-            rc2, n, log2 = gst_count(out, 'v4l2h264dec', tmp)
+            # The encoder's VUI colour description (GStreamer 2:4:5:4) has no
+            # V4L2 colorspace mapping in v4l2h264dec, so caps negotiation fails
+            # before the kernel sees a frame. Set bt601 to test the decoder.
+            rc2, n, log2 = gst_count(out, 'v4l2h264dec', tmp,
+                                     fix_caps='video/x-h264,colorimetry=(string)bt601')
             r.add('regress.iris-hw-roundtrip', PASS if n == 60 else FAIL,
-                  f'hardware decoder reads {n}/60 frames of the hardware-encoded (Baseline) stream',
-                  frames=n, log=log2)
+                  f'hardware decoder reads {n}/60 frames of the hardware-encoded stream '
+                  '(colorimetry forced to bt601)', frames=n, log=log2)
         else:
             r.add('regress.iris-h264-encode', FAIL, f'encoder produced no output: {log[-200:]}')
     c = dmesg_counts()
