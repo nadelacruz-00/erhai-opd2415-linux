@@ -37,7 +37,14 @@ python3 opd2415-tests/test_tree.py -v
    $T manual power-key
    ```
 
-2. Install the b100 package and reboot. In rEFInd, select the b100 entry.
+2. Back up the b8 modules, install the b100 package and reboot.
+   - Slot A (UniXNU `linux` entry): the dpkg hook `erhai-uefi publish` writes the new
+     kernel set to the inactive `/boot/erhai.{a,b}` and points `/boot/erhai` at it. The old
+     set stays as the rollback (`/usr/lib/erhai-migrate/erhai-uefi rollback`).
+   - rEFInd: select the new `.efi` entry.
+   - b8 and b100 share `/lib/modules/7.3.6-sm8750-themojoman`, so a rollback to b8 loads
+     b100 modules. Keep a copy of the b8 modules to restore with the rollback:
+     `sudo cp -a /lib/modules/7.3.6-sm8750-themojoman /var/backups/modules-7.3.6-b8`
 3. **On b100**, run the same commands, starting with `smoke` and `video`.
 4. Compare each pair of runs:
 
