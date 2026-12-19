@@ -87,12 +87,14 @@ class Board(unittest.TestCase):
         self.assertRegex(text, r'model = "OnePlus Pad 3";')
         self.assertRegex(text, r'compatible = "oneplus,erhai", "qcom,sm8750";')
 
-    def test_lid_switch_wakes_on_deassert(self):
-        # The gpio-keys picks act on exactly this switch.
+    def test_lid_switch_is_not_wakeup(self):
+        # Upstream stopped arming the cover hall switch as a wakeup: a floating
+        # line could wake the SoC. The gpio-keys picks still act on this switch.
         text = self.DTS.read_text()
-        block = text[text.index('linux,code = <SW_LID>') - 400:text.index('linux,code = <SW_LID>') + 400]
-        self.assertIn('wakeup-event-action = <EV_ACT_DEASSERTED>', block)
-        self.assertIn('wakeup-source', block)
+        start = text.index('switch-lid {')
+        block = text[start:text.index('};', start) + 2]
+        self.assertNotIn('wakeup-event-action', block)
+        self.assertNotIn('wakeup-source', block)
 
     def test_pdc_has_spi_config_region(self):
         # Without the second reg range the qcom-pdc picks do nothing.
@@ -118,7 +120,7 @@ class PogoKeyboard(unittest.TestCase):
         self.assertNotRegex(self.text, r'\{\s*0x0?224\s*,\s*KEY_BACK\s*\}')
 
     def test_touchpad_is_a_clickpad(self):
-        self.assertIn('__set_bit(INPUT_PROP_BUTTONPAD, dev->propbit);', self.text)
+        self.assertIn('__set_bit(INPUT_PROP_BUTTONPAD, tp->propbit);', self.text)
 
 
 if __name__ == '__main__':
